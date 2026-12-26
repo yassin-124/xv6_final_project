@@ -403,77 +403,94 @@ ireclaim(int dev)
 // If there is no such block, bmap allocates one.
 // returns 0 if out of disk space.
 static uint
-bmap(struct inode *ip, uint bn)
+get_entry(struct inode *ip, uint table, uint index)
 {
-  uint addr, *a;
-  struct buf *bp;
-
-  if(bn < NDIRECT){
-    if((addr = ip->addrs[bn]) == 0){
-      addr = balloc(ip->dev);
-      if(addr == 0)
-        return 0;
-      ip->addrs[bn] = addr;
-    }
-    return addr;
-  }
-  bn -= NDIRECT;
-
-  if(bn < NINDIRECT){
-    // Load indirect block, allocating if necessary.
-    if((addr = ip->addrs[NDIRECT]) == 0){
-      addr = balloc(ip->dev);
-      if(addr == 0)
-        return 0;
-      ip->addrs[NDIRECT] = addr;
-    }
-    bp = bread(ip->dev, addr);
-    a = (uint*)bp->data;
-    if((addr = a[bn]) == 0){
-      addr = balloc(ip->dev);
-      if(addr){
-        a[bn] = addr;
-        log_write(bp);
-      }
-    }
-    brelse(bp);
-    return addr;
+ struct buf *bp = bread(ip->dev, table);
+ uint *a = (uint*)bp->data;
+ if(a[index] == 0){
+  uint block = balloc(ip->dev);
+  if(block != 0){
+     a[index] = block;
+     log_write(bp);
+   }
   }
 
-  panic("bmap: out of range");
+  uint result = a[index];
+  brelse(bp);
+  return result;
 }
 
-// Truncate inode (discard contents).
-// Caller must hold ip->lock.
+
+static uint
+bmap(struct inode *ip, uint bn)
+{
+  uint slot;
+  if(bn < NDIRECT)
+    slot = bn;
+  else if(bn < NDIRECT + NINDIRECT)
+    slot = NDIRECT;
+  else if(bn < MAXFILE)
+    slot = NDIRECT + 1;
+  else
+    panic("bmap: out of range");
+
+  if(ip->addrs[slot] == 0)
+    ip->addrs[slot] = balloc(ip->dev);
+  uint addr = ip->addrs[slot];
+  if(addr == 0 || slot < NDIRECT)
+  return addr;
+
+
+  bn = bn - NDIRECT;
+  if(slot == NDIRECT)
+     return get_entry(ip, addr, bn);
+
+
+  bn = bn - NINDIRECT;
+  uint table = get_entry(ip, addr, bn / NINDIRECT);
+  if(table == 0)
+    return 0;
+  return get_entry(ip, table, bn % NINDIRECT); 
+
+}
+
+
+static void
+free_table(struct inode *ip, uint table, int level)
+{
+   struct buf *bp = bread(ip->dev, table);
+   uint *a = (uint*)bp->data;
+   for(int i = 0; i < NINDIRECT; i++){
+     if(a[i] == 0)
+       continue;
+     if(level == 2)
+       free_table(ip, a[i], 1);
+     else
+       bfree(ip->dev, a[i]);
+   }
+  brelse(bp);
+  bfree(ip->dev, table);
+}
+
+
 void
 itrunc(struct inode *ip)
 {
-  int i, j;
-  struct buf *bp;
-  uint *a;
-
-  for(i = 0; i < NDIRECT; i++){
-    if(ip->addrs[i]){
+   for(int i = 0; i < NDIRECT; i++){
+    if(ip->addrs[i] != 0)
       bfree(ip->dev, ip->addrs[i]);
-      ip->addrs[i] = 0;
-    }
-  }
+   }
+   if(ip->addrs[NDIRECT] != 0)
+   free_table(ip, ip->addrs[NDIRECT], 1);
+   if(ip->addrs[NDIRECT+1] != 0)
+    free_table(ip, ip->addrs[NDIRECT+1], 2);
 
-  if(ip->addrs[NDIRECT]){
-    bp = bread(ip->dev, ip->addrs[NDIRECT]);
-    a = (uint*)bp->data;
-    for(j = 0; j < NINDIRECT; j++){
-      if(a[j])
-        bfree(ip->dev, a[j]);
-    }
-    brelse(bp);
-    bfree(ip->dev, ip->addrs[NDIRECT]);
-    ip->addrs[NDIRECT] = 0;
-  }
-
+  memset(ip->addrs, 0, sizeof(ip->addrs));
   ip->size = 0;
   iupdate(ip);
+
 }
+
 
 // Copy stat information from inode.
 // Caller must hold ip->lock.
