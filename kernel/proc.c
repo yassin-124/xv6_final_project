@@ -102,6 +102,19 @@ allocpid()
   return pid;
 }
 
+static struct usyscall* make_pidpage(int pid)
+{
+  struct usyscall *page;
+
+  page=(struct usyscall*) kalloc();
+  if(page== 0)
+    return 0;
+
+  memset(page,0,PGSIZE);
+  page->pid=pid;
+  return page;
+}
+
 // Look in the process table for an UNUSED proc.
 // If found, initialize state required to run in the kernel,
 // and return with p->lock held.
@@ -127,6 +140,13 @@ found:
 
   // Allocate a trapframe page.
   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
+    freeproc(p);
+    release(&p->lock);
+    return 0;
+  }
+
+  p->pidpage =make_pidpage(p->pid);
+  if(p->pidpage== 0){
     freeproc(p);
     release(&p->lock);
     return 0;
@@ -161,6 +181,10 @@ freeproc(struct proc *p)
   if(p->pagetable)
     proc_freepagetable(p->pagetable, p->sz);
   p->pagetable = 0;
+  if(p->pidpage!= 0){
+    kfree((void*)p->pidpage);
+    p->pidpage= 0;
+  }
   p->sz = 0;
   p->pid = 0;
   p->parent = 0;
@@ -201,7 +225,13 @@ proc_pagetable(struct proc *p)
     uvmfree(pagetable, 0);
     return 0;
   }
-
+  
+  int perm =PTE_R | PTE_U;
+  int result =mappages(pagetable,USYSCALL,PGSIZE,(uint64)p->pidpage,perm);
+  if(result!= 0){
+    proc_freepagetable(pagetable,0);
+    return 0;
+  }
   return pagetable;
 }
 
@@ -211,6 +241,7 @@ void
 proc_freepagetable(pagetable_t pagetable, uint64 sz)
 {
   uvmunmap(pagetable, TRAMPOLINE, 1, 0);
+  uvmunmap(pagetable,USYSCALL,1,0);
   uvmunmap(pagetable, TRAPFRAME, 1, 0);
   uvmfree(pagetable, sz);
 }
